@@ -1,10 +1,12 @@
+import asyncio
 import csv,hashlib,hmac,io,json,os,secrets,sqlite3,time,uuid
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager,suppress
 from datetime import datetime,timezone
 from fastapi import FastAPI,Depends,HTTPException,Request,Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response
+from fastapi.responses import Response,JSONResponse
 import db
+import demo
 from models import Register,Login,Profile,CompanyCode,TripCreate,TripStart,TripFinish,CaptureTransport,Sample,GPSReading,Preferences,PasswordChange,CompanyProfile,BiometricEnroll,BiometricLogin,BiometricRevoke
 from analysis import classify,distance_m
 from location import select_location
@@ -55,13 +57,32 @@ def scope(conn,user):
 
 def trip_for(conn,trip_id,user,write=False):
     trip=conn.execute('SELECT t.*,u.public_rider_id FROM trips t JOIN users u ON u.id=t.rider_id WHERE t.id=?',(trip_id,)).fetchone()
-    if not trip or (trip['rider_id']!=user['id'] and (write or trip['company_id'] not in scope(conn,user))):raise HTTPException(404,'Trip not found')
+    owner_only=write or (db.DEMO_MODE and user['role']=='rider')
+    if not trip or (trip['rider_id']!=user['id'] and (owner_only or trip['company_id'] not in scope(conn,user))):raise HTTPException(404,'Trip not found')
     return dict(trip)
 
 def ingest(trip_id,sample):
     with db.connection() as conn:
         conn.execute('BEGIN IMMEDIATE')
         return ingest_in_transaction(conn,trip_id,sample)
+
+def advance_demo_trip(conn,trip,through):
+    last=conn.execute('SELECT MAX(device_ms) FROM samples WHERE trip_id=?',(trip['id'],)).fetchone()[0]
+    started=datetime.fromisoformat(trip['started_at'])
+    for sample in demo.samples(trip['id'],started,through,-1 if last is None else last):
+        ingest_in_transaction(conn,trip['id'],sample)
+
+def advance_demo_trips():
+    through=datetime.now(timezone.utc)
+    with db.connection() as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        for trip in conn.execute("SELECT * FROM trips WHERE state='active'").fetchall():
+            advance_demo_trip(conn,trip,through)
+
+async def demo_loop():
+    while True:
+        await asyncio.to_thread(advance_demo_trips)
+        await asyncio.sleep(1)
 
 def ingest_in_transaction(conn,trip_id,sample):
     received=now()
@@ -131,6 +152,18 @@ bridge=DeviceBridge(consume_status)
 async def lifespan(app):
     global watch_trip
     db.initialize()
+    if db.DEMO_MODE:
+        with db.connection() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            demo.seed_accounts(conn,db.DEMO_DIR,password_hash,now())
+        task=asyncio.create_task(demo_loop())
+        try:
+            yield
+        finally:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+        return
     with db.connection() as conn:
         active=conn.execute("SELECT id FROM trips WHERE state='active' AND capture_transport='usb' ORDER BY started_at DESC LIMIT 1").fetchone()
         watch_trip=active['id'] if active else None
@@ -142,8 +175,17 @@ app=FastAPI(title='MERSAD API',version='0.1.0',lifespan=lifespan)
 app.add_middleware(CORSMiddleware,allow_origin_regex=r'^http://(?:localhost|127\.0\.0\.1)(?::\d+)?$',
     allow_origins=[x for x in os.environ.get('MERSAD_ALLOWED_ORIGINS','').split(',') if x],allow_methods=['GET','POST','PATCH'],allow_headers=['Authorization','Content-Type'])
 
+@app.middleware('http')
+async def demo_api_namespace(request:Request,call_next):
+    if db.DEMO_MODE:
+        path=request.scope['path']
+        if not path.startswith('/demo/api/'):
+            return JSONResponse({'detail':'Use the Demo API'},status_code=404)
+        request.scope['path']=path.removeprefix('/demo')
+    return await call_next(request)
+
 @app.get('/api/health')
-def health():return {'ok':True,'database':'sqlite','schema_version':9,'mode':'local development','device_fresh':bridge.snapshot()['fresh']}
+def health():return {'ok':True,'database':'sqlite','schema_version':9,'mode':'demo' if db.DEMO_MODE else 'local development','device_fresh':False if db.DEMO_MODE else bridge.snapshot()['fresh']}
 @app.get('/api/telemetry')
 def telemetry(request:Request):
     if request.client is None or request.client.host not in {'127.0.0.1','::1','localhost','testclient'}:current_user(request)
@@ -151,6 +193,7 @@ def telemetry(request:Request):
 
 @app.post('/api/auth/register',status_code=201)
 def register(body:Register):
+    if db.DEMO_MODE:raise HTTPException(403,'Use a provided Demo account')
     user={'id':uid(),**body.model_dump(),'created_at':now()}
     with db.connection() as conn:
         conn.execute('BEGIN IMMEDIATE')
@@ -229,6 +272,7 @@ def trips(user=Depends(current_user)):
         return [dict(r) for r in rows]
 @app.post('/api/trips',status_code=201)
 def create_trip(body:TripCreate,user=Depends(current_user)):
+    if db.DEMO_MODE:raise HTTPException(403,'Use New demo trip')
     if user['role']!='rider':raise HTTPException(403,'Only riders can create their trips')
     with db.connection() as conn:
         if body.company_id and body.company_id not in scope(conn,user):raise HTTPException(403,'Link this company first')
@@ -236,8 +280,29 @@ def create_trip(body:TripCreate,user=Depends(current_user)):
         conn.execute('INSERT INTO trips(id,rider_id,company_id,pickup,destination,state,planned_route,speed_limit_kph,capture_transport) VALUES(?,?,?,?,?,?,?,?,?)',(trip_id,user['id'],body.company_id,body.pickup,body.destination,'planned',json.dumps(body.planned_route),body.speed_limit_kph,body.capture_transport))
         return trip_for(conn,trip_id,user)
 
+@app.post('/api/demo/trips',status_code=201)
+def create_demo_trip(user=Depends(current_user)):
+    if not db.DEMO_MODE:raise HTTPException(404,'Demo is unavailable')
+    if user['role']!='rider':raise HTTPException(403,'Rider access required')
+    with db.connection() as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        if demo.COMPANY not in scope(conn,user):raise HTTPException(403,'Demo team access required')
+        existing=conn.execute(
+            "SELECT id FROM trips WHERE rider_id=? AND state IN ('active','planned') ORDER BY state LIMIT 1",
+            (user['id'],),
+        ).fetchone()
+        if existing:return trip_for(conn,existing['id'],user)
+        trip_id=demo.PREFIX+uid()
+        conn.execute(
+            "INSERT INTO trips(id,rider_id,company_id,pickup,destination,state,planned_route,speed_limit_kph,capture_transport) "
+            "VALUES(?,?,?,?,?,'planned',?,60,'phone')",
+            (trip_id,user['id'],demo.COMPANY,'Demo start','Demo finish',json.dumps(demo.ROUTE)),
+        )
+        return trip_for(conn,trip_id,user)
+
 @app.post('/api/trips/{trip_id}/capture-transport')
 def capture_transport(trip_id:str,body:CaptureTransport,user=Depends(current_user)):
+    if db.DEMO_MODE:raise HTTPException(403,'Demo uses simulated readings')
     with db.connection() as conn:
         conn.execute('BEGIN IMMEDIATE')
         trip=trip_for(conn,trip_id,user,True)
@@ -275,6 +340,7 @@ def finish_trip(trip_id:str,body:TripFinish|None=None,user=Depends(current_user)
         if trip['state']!='active':raise HTTPException(409,'Trip is not active')
         timestamp=body.completed_at if body and body.completed_at else datetime.now(timezone.utc)
         if timestamp.tzinfo is None or timestamp.timestamp()>time.time()+30 or timestamp<datetime.fromisoformat(trip['started_at']):raise HTTPException(422,'Trip completion time is invalid')
+        if db.DEMO_MODE:advance_demo_trip(conn,trip,min(timestamp,datetime.now(timezone.utc)))
         latest=conn.execute('SELECT captured_at FROM samples WHERE trip_id=? ORDER BY id DESC LIMIT 1',(trip_id,)).fetchone()
         if latest and timestamp<datetime.fromisoformat(latest['captured_at']):raise HTTPException(422,'Completion precedes a recorded sample')
         conn.execute("UPDATE trips SET state='completed',completed_at=? WHERE id=?",(timestamp.isoformat(),trip_id))
@@ -293,6 +359,7 @@ def trip_detail(trip_id:str,user=Depends(current_user)):
     return {**trip,'samples':samples,'events':events}
 @app.post('/api/trips/{trip_id}/samples')
 def sample_batch(trip_id:str,body:list[Sample],user=Depends(current_user)):
+    if db.DEMO_MODE:raise HTTPException(403,'Demo readings are generated by the server')
     if len(body)>500:raise HTTPException(422,'At most 500 samples per batch')
     with db.connection() as conn:
         conn.execute('BEGIN IMMEDIATE')

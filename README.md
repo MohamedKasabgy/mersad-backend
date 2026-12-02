@@ -198,3 +198,39 @@ Company-scoped rider, trip, event and fleet DTOs expose `public_rider_id` for di
 Canonical API: `http://mhmds-macbook-air.local:8765`; company website: `http://mhmds-macbook-air.local:8080`. Confirm with `scutil --get LocalHostName`, `dscacheutil -q host -a name mhmds-macbook-air.local`, then `curl --noproxy '*' http://mhmds-macbook-air.local:8765/api/health`. Device-side reachability must be checked after the native build on the same network. The endpoint is build configuration; a stale cached numeric IP must not override a newly built endpoint.
 
 Restart from this directory with `./start-lan.sh`. It preserves supplied host/port/serial/data/origin overrides and uses the same default database/serial device. Restarting the service does not finish active trips. Phone recording queues retain captured times while the network is unavailable. Changing the endpoint alias can require re-enabling biometric login because its protected credential is bound to the API issuer.
+
+## Team Demo
+
+Run `./run-demo.sh` to start the separate demo API on port `8767`. It uses
+`data/demo/demo.sqlite3`, disables the serial reader, and presents only
+`/demo/api/` routes. The ordinary `MERSAD_DATABASE` setting does not select
+the demo database. SQLite checks the database mode before opening either
+environment for use.
+
+On first start, the script creates `data/demo/accounts.json` with one manager
+and five rider accounts. Share each test login privately with the team. The
+database and the credential file stay in the ignored local data directory.
+Use a distinct `MERSAD_DEMO_DIR` for another demo instance.
+
+For a team session on your local network, start it with the hostname or IP
+the phones can reach and allow your website's exact origin, for example:
+
+```sh
+MERSAD_HOST=0.0.0.0 MERSAD_ALLOWED_ORIGINS=http://your-mac.local:8081 ./run-demo.sh
+```
+
+Build the [rider app](https://github.com/MohamedKasabgy/mersad-app/tree/demo)
+and [company website](https://github.com/MohamedKasabgy/mersad-website/tree/demo)
+from their `demo` branches with `MERSAD_DEMO=true` and
+`API_BASE=http://your-mac.local:8767`. The app creates a simulated trip scoped
+to the signed-in rider. Use **Trips → New demo trip → Generate Route → Start
+Trip**. The server records one point per second, including a 54 km/h peak,
+a braking event, and a stop. Let it run for 25 seconds before ending the trip
+to see the complete route. Demo accounts and observations never enter the
+ordinary service. The simulation does not request Bluetooth or phone GPS.
+
+In the company website, sign in as the demo manager and open
+**Riders & Trips → the demo rider → the trip**. Trip Review updates the map,
+maximum speed, and event timeline as readings arrive. **Risky Events**
+also lists the detected braking event. The rider can end the trip and
+create a fresh run. Keep the server running while the team tests.

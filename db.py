@@ -4,10 +4,27 @@ from contextlib import contextmanager
 from pathlib import Path
 
 ROOT = Path(__file__).parent
-DATABASE = Path(os.environ.get('MERSAD_DATABASE', ROOT / 'data' / 'mersad.sqlite3'))
+DEMO_MODE = os.environ.get('MERSAD_DEMO_MODE') == '1'
+DEMO_DIR = Path(os.environ.get('MERSAD_DEMO_DIR', ROOT / 'data' / 'demo'))
+DEMO_DATABASE_ID = 0x4D525344
+DATABASE = (
+    DEMO_DIR / 'demo.sqlite3' if DEMO_MODE
+    else Path(os.environ.get('MERSAD_DATABASE', ROOT / 'data' / 'mersad.sqlite3'))
+)
+
+
+def _check_database_mode(db):
+    marker = db.execute('PRAGMA application_id').fetchone()[0]
+    if DEMO_MODE and not marker:
+        existing = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1").fetchone()
+        if not existing:
+            db.execute(f'PRAGMA application_id={DEMO_DATABASE_ID}')
+            marker = DEMO_DATABASE_ID
+    if (DEMO_MODE and marker != DEMO_DATABASE_ID) or (not DEMO_MODE and marker == DEMO_DATABASE_ID):
+        raise RuntimeError('MERSAD database mode does not match the server mode')
 
 def initialize():
-    DATABASE.parent.mkdir(parents=True, exist_ok=True)
+    DATABASE.parent.mkdir(mode=0o700 if DEMO_MODE else 0o777, parents=True, exist_ok=True)
     with connection() as db:
         db.executescript((ROOT / 'database' / 'schema.sql').read_text())
         db.execute('BEGIN IMMEDIATE')
@@ -54,9 +71,10 @@ def initialize():
 def connection():
     db = sqlite3.connect(DATABASE, timeout=10)
     db.row_factory = sqlite3.Row
-    db.execute('PRAGMA foreign_keys=ON')
-    db.execute('PRAGMA journal_mode=WAL')
     try:
+        _check_database_mode(db)
+        db.execute('PRAGMA foreign_keys=ON')
+        db.execute('PRAGMA journal_mode=WAL')
         yield db
         db.commit()
     except BaseException:
